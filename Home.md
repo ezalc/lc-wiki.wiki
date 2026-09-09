@@ -75,7 +75,8 @@ Does not reset the database.
 Only if you need a fresh db, destructive, take a safety dump first.
 ```
 # safety dump, adjust port per machine (test-1=5432, test-2=5442, test-3=5452)
-sudo machinectl shell test-1 /usr/bin/env pg_dump -h 127.0.0.1 -p 5432 -U postgres -d lc -Fc -f /tmp/predump.dump
+# excludes directus_*, that data is reseeded fresh on rebuild, restoring old rows collides with the seed
+sudo machinectl shell test-1 /usr/bin/env pg_dump -h 127.0.0.1 -p 5432 -U postgres -d lc -T 'directus_*' -f /tmp/predump.sql
 
 # drop db (requires "ephemeral" in that machine's lc.tests, or this refuses to run)
 sudo systemd-run --machine=test-1 --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c "
