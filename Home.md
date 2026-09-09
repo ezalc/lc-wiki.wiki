@@ -163,9 +163,15 @@ Update-url: same command as shipping, args swapped, since old `versions/<version
 ```
 sudo ln -sfn versions/<previous-good-version> /var/lib/machines/test-3/var/lib/controller-update/<bad-version>
 ```
-Or `infra/scripts/ship-update-url.sh <previous-good-version> <bad-version>`.
-
-Direct install: old builds stay under `/srv/controller_<version>`. `infra/scripts/deploy-controller.sh <previous-good-version>` doubles as rollback, skips the copy if that version is already under `/srv` and just re-points the symlink. Needs that dir to still exist.
+Direct install: old builds stay under `/srv/controller_<version>` on the device, they aren't deleted automatically. Rolling back is the same steps as 2.3 but skip the copy, just re-point the symlink:
+```
+sudo systemctl disable controller-app controller-kea controller-networking-setup controller-host-networking-setup
+sudo portablectl detach controller --now
+sudo rm -f /var/lib/portables/controller
+sudo ln -sfn /srv/controller_<previous-good-version> /var/lib/portables/controller
+sudo portablectl attach controller --enable --now --profile=trusted
+```
+Needs that `/srv` directory to still exist.
 
 ### 2.6 Troubleshooting
 
@@ -181,22 +187,3 @@ sudo nix-collect-garbage -d
 sudo machinectl shell test-1 /usr/bin/env nix-collect-garbage -d   # repeat per container
 ```
 Check with `df -h` before and after.
-
-## 4. Scripts
-
-Scripts for sections 1-3 live in `infra/scripts/`. Each host has `~/lc` checked out with no remote of its own, your dev repo has a remote per host instead, shipping code there is a push not a pull:
-```
-git push -f 13.212.173.17 master     # controller build host
-git push -f test-api-1.ezatech.net master   # jump host
-```
-(`git remote -v` lists them; target repo has `receive.denyCurrentBranch=updateInstead`, so push updates the working tree directly.)
-
-Then ssh in and run the matching script from `~/lc`:
-- `infra/scripts/rebuild-server.sh <test-1|test-2|test-3> [--reset-db]`, section 1
-- `infra/scripts/build-controller.sh <update|portable>`, section 2.1
-- `infra/scripts/ship-update-url.sh <new-version> <old-version>`, section 2.2, run on the jump host
-- `infra/scripts/gc.sh [container ...]`, section 3.1
-
-`infra/scripts/deploy-controller.sh <version>` is standalone, controllers don't have `~/lc` checked out, copy it onto the device with the build's `result` dir and run it there. Also doubles as rollback, see 2.5. Tunnel setup in 2.3.
-
-All scripts ask before anything destructive (dirty git, db reset), and sanity-check themselves at the end.
