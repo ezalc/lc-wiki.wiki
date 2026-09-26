@@ -8,7 +8,7 @@ Covers the test/staging setup only (test-1/2/3, the build host, controller devic
 - **process-app** (`ezalc/process-app`): controller-app, runs on the RFID station controllers (cabinet, workbench, conveyor).
 - **driver-app** (`ezalc/driver-app`): driver-facing mobile/web app.
 - **lc-packaging** (`ezalc/lc-packaging`): Tauri packaging for the controller-app client.
-- **hotel-handheld-app** (`ezalc/hotel-handheld-app`): handheld RFID scanner app for hotel-side staff.
+- **handheld-app** (`ezalc/handheld-app`): handheld RFID scanner app for hotel-side staff.
 - **qr-details-app** (`ezalc/qr-details-app`): QR code lookup/detail view.
 - **simulation-test** (`ezalc/simulation-test`): load/simulation test harness against a test server.
 - **vgtag-scrape** (`ezalc/vgtag-scrape`): RFID tag inventory scrape/sweep scripts.
@@ -18,6 +18,7 @@ Covers the test/staging setup only (test-1/2/3, the build host, controller devic
 | Machine | Where | Postgres port |
 |---|---|---|
 | test-1 / test-2 / test-3 | containers on the jump host | 5432 / 5442 / 5452 |
+| test-4 | container on the jump host, throwaway schema-diff reference box (see 1.3), not a stable target | 5462 |
 | controller devices (cabinet, workbench, conveyor) | physical, tailscale-only, reached via jump-host tunnel | n/a |
 
 Controller tailscale IPs (re-check with `ssh admin@test-api-1.ezatech.net tailscale status`, they can change):
@@ -35,7 +36,7 @@ Controller tailscale IPs (re-check with `ssh admin@test-api-1.ezatech.net tailsc
 - Controllers: only via a tunnel through the jump host, see 2.3.
 
 One config file per machine, kept outside the repo so `git checkout` never wipes them:
-- Jump host: `~/configs/test-1.nix`, `~/configs/test-2.nix`, `~/configs/test-3.nix`
+- Jump host: `~/configs/test-1.nix`, `~/configs/test-2.nix`, `~/configs/test-3.nix`, `~/configs/test-4.nix`
 - Build host: `~/configs/test-controller.nix`
 
 Each config sets `lc.tests`, test-only flags:
@@ -68,7 +69,7 @@ sudo machinectl shell $MACHINE /usr/bin/env bash -c 'nixos-rebuild switch --file
 ```
 Sanity check: `sudo machinectl shell $MACHINE /usr/bin/env systemctl status postgresql dashboard postgrest haproxy`, all active, no failed units.
 
-Does not reset the database.
+Rebuilding does **not** touch an existing database. NixOS's `initialScript` only runs once, on a brand-new postgres data directory. Newer schema commits in `~/lc` never reach a machine that already has a db this way. Use 1.2 (destructive) or 1.3 (non-destructive) for that.
 
 ### 1.2 Full db reset (drop + recreate from latest schema)
 
@@ -76,7 +77,14 @@ Only if you need a fresh db, destructive, take a safety dump first.
 ```
 # safety dump, adjust port per machine (test-1=5432, test-2=5442, test-3=5452)
 # excludes directus_*, that data is reseeded fresh on rebuild, restoring old rows collides with the seed
-sudo machinectl shell test-1 /usr/bin/env pg_dump -h 127.0.0.1 -p 5432 -U postgres -d lc -T 'directus_*' -f /tmp/predump.sql
+sudo systemd-run --machine=test-1 --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c "sudo -u postgres pg_dump -p 5432 -d lc -T 'directus_*' -f /tmp/predump.sql"
+
+# pull the dump out of the container to the jump host (containers have a private /tmp, host bind paths don't reach it)
+sudo machinectl copy-from test-1 /tmp/predump.sql ~/predump-test-1.sql
+
+# roles (directus, admin, api_role, api_anon, ...) are cluster-level, pg_dump never captures them or their grants. Dump separately if you'll restore this anywhere:
+sudo systemd-run --machine=test-1 --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c "sudo -u postgres pg_dumpall --roles-only -f /tmp/preroles.sql"
+sudo machinectl copy-from test-1 /tmp/preroles.sql ~/preroles-test-1.sql
 
 # drop db (requires "ephemeral" in that machine's lc.tests, or this refuses to run)
 sudo systemd-run --machine=test-1 --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c "
@@ -87,6 +95,47 @@ nixos-rebuild switch --file /etc/nixos/target/reset.nix
 # then rebuild normally (1.1) to recreate the db fresh
 ```
 Check row counts and a couple of app pages before trusting it.
+
+If you only need a schema change applied without losing the machine's live data, use 1.3 instead.
+
+## 1.3 Schema migration without wiping the db (pgdelta)
+
+Applies newer schema commits to a machine with real/live-ish data, without wiping it (unlike 1.2). Diffs a fresh reference build against the live db and generates the SQL to catch the live db up.
+
+1. **Build a throwaway reference container** on the commit to diff against (test-4 is the spare slot, reuses test-1's hostnames to dodge ACME/DNS setup, own ports, own db):
+   ```
+   sudo systemd-run --machine=test-4 --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c 'systemctl stop postgresql; rm -rf /var/lib/postgresql'
+   # then rebuild test-4 same as 1.1, on the commit to compare against
+   ```
+   Match `lc.tests` on test-4 to the live machine's actual flags, or you'll get false-positive diffs from features the live machine never had on. Never include `"time"` on the reference box, it bakes in the mock-clock override.
+
+2. **Run pgdelta on the jump host** (lives at `~/pgdelta` there, so anyone with jump host access can use it, not just off one person's laptop). One-time setup already done, just needs `nix-shell`:
+   ```
+   cd ~/pgdelta && nix-shell
+   ```
+   No tunnel needed since it runs on the jump host itself, both dbs are just `127.0.0.1:<port>` from there.
+
+3. **Plan, then render** (inside the `nix-shell`):
+   ```
+   node_modules/.bin/pgdelta plan --source postgres://postgres@127.0.0.1:<live-db-port>/lc --desired postgres://postgres@127.0.0.1:<test-4-db-port>/lc --out plan.json
+   node_modules/.bin/pgdelta render --plan plan.json --out plan.sql --allow-drops
+   ```
+   Check the summary's `destructive`/`rewrite risk` counts. `destructive: 0` isn't automatically safe, also check:
+   - `ADD COLUMN ... NOT NULL` with no default fails against a table with existing rows. pgdelta won't add a backfill for you, insert `UPDATE ... SET col = <default> WHERE col IS NULL` by hand, between the nullable `ADD COLUMN` and the `NOT NULL`.
+   - Any real `DROP TABLE`/`DROP COLUMN`: check row counts on the live db, confirm the source commit actually intends the removal.
+   - Multiple numbered output files (`plan_1.sql`, `plan_2.sql`...) must run as **separate transactions in order**. Happens when one file adds an enum value a later file depends on already being committed.
+
+4. **Back up anyway** (`pg_dump -Fc` + `pg_dumpall --roles-only`, per 1.2) even for a clean plan.
+
+5. **Wrap and apply**:
+   ```
+   { echo "begin;"; cat plan.sql; echo "commit;"; } > plan-wrapped.sql
+   sudo machinectl copy-to <machine> plan-wrapped.sql /tmp/plan-wrapped.sql
+   sudo systemd-run --machine=<machine> --pipe --wait --quiet /run/current-system/sw/bin/bash -l -c "sudo -u postgres psql -p <port> -d lc -v ON_ERROR_STOP=1 -f /tmp/plan-wrapped.sql"
+   ```
+   `ON_ERROR_STOP=1` + the transaction wrap: any failure rolls back clean, nothing half-migrated.
+
+6. **Verify**: services active, row counts, and actually exercise the feature the commits were for. A clean apply only proves the schema matches the diff, not that the view/function logic is bug-free (seen once: a view's scalar subquery threw `more than one row returned by a subquery used as an expression` once live data had more than one matching row, an SQL bug, unrelated to the migration itself).
 
 ## 2. Controller-app
 
@@ -182,9 +231,13 @@ Crash-loops on a fresh/reset local db: check `sudo journalctl -u controller-app.
 
 ### 3.1 Free up disk space (nix store bloat)
 
-Old generations pile up in the nix store, on the host and inside each container. Run on the host, and on whichever container is tight on space:
+Each container has its own private store, all counted against the same host disk. Run on the host and every container, not just the one that looks tight:
 ```
-sudo nix-collect-garbage -d
-sudo machinectl shell test-1 /usr/bin/env nix-collect-garbage -d   # repeat per container
+sudo /nix/var/nix/profiles/default/bin/nix-collect-garbage -d
+sudo systemd-run --machine=test-1 --pipe --wait --quiet bash -l -c 'nix-collect-garbage -d'   # repeat per container
 ```
-Check with `df -h` before and after.
+Check with `df -h` before and after. This host has hit critical (<10% free) more than once, so check disk before any new-machine build or full rebuild, not just when something's already broken.
+
+### 3.2 Running SQL against a container's db
+
+Nested quoting (`ssh | systemd-run ... bash -c "psql -c '...'"`) breaks past 2-3 levels. For anything non-trivial: write the SQL to a local file, `scp` to the jump host, `machinectl copy-to <machine> ~/file.sql /tmp/file.sql`, then `psql -f /tmp/file.sql` inside. Same trick is the only reliable way to get a file *out* of a container too. Each container's `/tmp` is a private tmpfs, so a host path like `/var/lib/machines/test-1/tmp/...` won't see it.
