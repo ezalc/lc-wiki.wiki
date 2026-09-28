@@ -113,9 +113,7 @@ Diffs a fresh reference build against the live db, generates SQL to catch the li
    node_modules/.bin/pgdelta render --plan plan.json --out plan.sql --allow-drops
    ```
    Check summary's `destructive`/`rewrite risk` counts. `destructive: 0` isn't automatically safe:
-   - `ADD COLUMN ... NOT NULL` with no default fails against a table with existing rows. pgdelta won't backfill for you, add `UPDATE ... SET col = <default> WHERE col IS NULL` by hand, between the nullable `ADD COLUMN` and the `NOT NULL`.
-   - Real `DROP TABLE`/`DROP COLUMN`: check row counts on live db, confirm the source commit really wants the removal.
-   - Multiple numbered output files (`plan_1.sql`, `plan_2.sql`...): run as **separate transactions in order**. Happens when one file adds an enum value a later file needs already committed.
+   - `DROP TABLE`/`DROP COLUMN`: check row counts on live db, confirm the source commit really wants the removal.
 
 4. Back up anyway (`pg_dump -Fc` + `pg_dumpall --roles-only`, per 1.2), even for a clean plan.
 
@@ -211,6 +209,7 @@ Check `df -h` before/after. Host has hit critical (<10% free) more than once, ch
 
 ### 3.2 Running SQL against a container's db
 
-Nested quoting (`ssh | systemd-run ... bash -c "psql -c '...'"`) breaks past 2-3 levels. For anything non-trivial: write SQL to a local file, `scp` to jump host, `machinectl copy-to <machine> ~/file.sql /tmp/file.sql`, then `psql -f /tmp/file.sql` inside.
-
-Same trick is the only reliable way to get a file *out* of a container too. Each container's `/tmp` is a private tmpfs, a host path like `/var/lib/machines/test-1/tmp/...` won't see it.
+Nested quoting (`ssh | systemd-run ... bash -c "psql -c '...'"`) is difficult to write.
+Methods:
+1. (Zai) For anything non-trivial: write SQL to a local file, `scp` to jump host, `machinectl copy-to <machine> ~/file.sql /tmp/file.sql`, then `psql -f /tmp/file.sql` inside.
+2. (Jae recommendation) I recommend to not create temp files if unnecessary. I also discourage littering /tmp generally as a habit. Use psql <CONNECTION-STRING> <-f/-c> your script. Port forward if necessary.
